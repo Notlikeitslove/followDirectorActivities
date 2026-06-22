@@ -1,4 +1,4 @@
-/* Bảng giám sát — đối tượng & tín hiệu */
+/* Bảng giám sát — mục tiêu bảo vệ & tín hiệu */
 
 function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -49,13 +49,27 @@ function updateTargetScopeMeta(targetCount, hours) {
   if (!el) return;
   const n = Number(targetCount);
   const h = Number(hours);
-  const nLabel = Number.isFinite(n) && n >= 0 ? `${n} đối tượng` : "— đối tượng";
+  const nLabel = Number.isFinite(n) && n >= 0 ? `${n} mục tiêu bảo vệ` : "— mục tiêu bảo vệ";
   const hLabel =
     Number.isFinite(h) && h > 0 ? `hiển thị ${h} giờ gần nhất` : "hiển thị — giờ gần nhất";
   el.textContent = `${nLabel} · ${hLabel}`;
 }
 
-function setEditMode(originalName, displayName, position, idx) {
+function showAddForm() {
+  const collapse = document.getElementById("addFormCollapse");
+  const toggle = document.getElementById("btnToggleAddForm");
+  if (collapse) collapse.hidden = false;
+  if (toggle) toggle.classList.add("is-open");
+}
+
+function hideAddForm() {
+  const collapse = document.getElementById("addFormCollapse");
+  const toggle = document.getElementById("btnToggleAddForm");
+  if (collapse) collapse.hidden = true;
+  if (toggle) toggle.classList.remove("is-open");
+}
+
+function setEditMode(originalName, displayName, position, bio, idx) {
   window.__EDITING_TARGET__ = originalName || null;
   const hint = document.getElementById("editHint");
   const hintText = document.getElementById("editHintText");
@@ -66,10 +80,13 @@ function setEditMode(originalName, displayName, position, idx) {
   const formActions = document.getElementById("targetFormActions");
   const nameInp = document.getElementById("targetName");
   const posInp = document.getElementById("targetPos");
+  const bioInp = document.getElementById("targetBio");
 
   if (originalName) {
+    showAddForm();
     nameInp.value = displayName || originalName;
     posInp.value = position || "";
+    if (bioInp) bioInp.value = bio || "";
     hint?.classList.add("visible");
     if (hintText) hintText.textContent = "Đang sửa: " + originalName;
     if (btnLabel) btnLabel.textContent = "Lưu";
@@ -81,8 +98,10 @@ function setEditMode(originalName, displayName, position, idx) {
       el.classList.toggle("editing", i === idx);
     });
   } else {
+    hideAddForm();
     nameInp.value = "";
     posInp.value = "";
+    if (bioInp) bioInp.value = "";
     hint?.classList.remove("visible");
     if (btnLabel) btnLabel.textContent = "Thêm";
     if (btnIcon) btnIcon.setAttribute("data-lucide", "plus");
@@ -97,7 +116,7 @@ function setEditMode(originalName, displayName, position, idx) {
 function startEditTarget(idx) {
   const t = cfgTargets()[idx];
   if (!t) return;
-  setEditMode(t.name || "", t.name || "", t.position || "", idx);
+  setEditMode(t.name || "", t.name || "", t.position || "", t.bio || "", idx);
   document.getElementById("targetName")?.focus();
 }
 
@@ -129,12 +148,19 @@ function positionForTargetName(name) {
   return String(hit?.position || "").trim();
 }
 
-function matchesTargetSearch(name, position, snippet, q) {
+function bioForTargetName(name) {
+  const n = String(name || "").trim();
+  const hit = (cfgTargets() || []).find((t) => String(t?.name || "").trim() === n);
+  return String(hit?.bio || "").trim();
+}
+
+function matchesTargetSearch(name, position, bio, snippet, q) {
   if (!q) return true;
   const n = normalizeSearchText(name);
   const p = normalizeSearchText(position);
+  const b = normalizeSearchText(bio);
   const s = normalizeSearchText(snippet);
-  return n.includes(q) || p.includes(q) || s.includes(q);
+  return n.includes(q) || p.includes(q) || b.includes(q) || s.includes(q);
 }
 
 function applyTargetSearch() {
@@ -149,7 +175,8 @@ function applyTargetSearch() {
     totalTargets += 1;
     const name = el.querySelector(".t-name")?.textContent || "";
     const pos = el.querySelector(".t-pos")?.textContent || "";
-    const ok = matchesTargetSearch(name, pos, "", q);
+    const bio = el.querySelector(".t-bio")?.textContent || "";
+    const ok = matchesTargetSearch(name, pos, bio, "", q);
     el.classList.toggle("is-filtered-out", !ok);
     if (ok) visTargets += 1;
   });
@@ -165,8 +192,9 @@ function applyTargetSearch() {
     totalCards += 1;
     const name = el.dataset.targetName || "";
     const pos = el.dataset.targetPosition || "";
+    const bio = el.dataset.targetBio || "";
     const snippet = el.dataset.targetSnippet || "";
-    const ok = matchesTargetSearch(name, pos, snippet, q);
+    const ok = matchesTargetSearch(name, pos, bio, snippet, q);
     el.classList.toggle("is-filtered-out", !ok);
     if (ok) visCards += 1;
   });
@@ -179,8 +207,9 @@ function applyTargetSearch() {
   document.querySelectorAll("#recentFeedBody .feed-item").forEach((el) => {
     const name = el.dataset.targetName || "";
     const pos = positionForTargetName(name);
+    const bio = bioForTargetName(name);
     const snippet = el.querySelector(".fi-meta")?.textContent || "";
-    const ok = matchesTargetSearch(name, pos, snippet, q);
+    const ok = matchesTargetSearch(name, pos, bio, snippet, q);
     el.classList.toggle("is-filtered-out", !ok);
   });
 
@@ -282,14 +311,18 @@ function renderTargets(cfg) {
   targetsList.innerHTML = "";
   if (!targets.length) {
     targetsList.innerHTML =
-      '<div class="empty" title="Thêm đối tượng bên trên"><i data-lucide="users"></i>Chưa có</div>';
+      '<div class="empty" title="Thêm mục tiêu bảo vệ bên trên"><i data-lucide="users"></i>Chưa có</div>';
     if (window.lucide) lucide.createIcons();
     return;
   }
+
+  // [DISABLED] selectAllRow + sidebar checkboxes — moved to center cards
+  // const selectAllRow = document.createElement("div"); ...
   const hours = parseHoursRange();
   targets.forEach((t, idx) => {
     const name = t.name || "";
     const pos = t.position || "";
+    const bio = t.bio || "";
     const href =
       "/target?name=" +
       encodeURIComponent(name) +
@@ -299,22 +332,30 @@ function renderTargets(cfg) {
     div.className = "t-item";
     div.dataset.targetName = name;
     div.dataset.targetPosition = pos;
+    div.dataset.targetBio = bio;
     div.innerHTML = `
-      <div class="avatar">${escapeHtml(initials(name))}</div>
       <div>
         <div class="t-name">${escapeHtml(name)}</div>
         ${pos ? `<div class="t-pos">${escapeHtml(pos)}</div>` : ""}
+        ${bio ? `<div class="t-bio">${escapeHtml(bio)}</div>` : ""}
       </div>
       <div class="t-ops">
-        <button type="button" class="btn btn-glass btn-icon btn-scan-target" data-scan-target="${escapeHtml(name)}" title="Quét riêng đối tượng này (không quét các đối tượng khác)">
-          <i data-lucide="play"></i>
-        </button>
-        <button type="button" class="btn btn-glass btn-icon" data-edit="${idx}" title="Sửa">
-          <i data-lucide="pencil"></i>
-        </button>
-        <a class="btn btn-glass btn-icon" href="${escapeHtml(href)}" title="Xem chi tiết">
-          <i data-lucide="arrow-right"></i>
-        </a>
+        <div class="t-ops-more">
+          <button type="button" class="btn btn-glass btn-icon" title="Thao tác">
+            <i data-lucide="more-horizontal"></i>
+          </button>
+          <div class="t-ops-popup">
+            <button type="button" class="btn btn-glass btn-icon btn-scan-target" data-scan-target="${escapeHtml(name)}" title="Quét riêng">
+              <i data-lucide="play"></i>
+            </button>
+            <button type="button" class="btn btn-glass btn-icon" data-edit="${idx}" title="Sửa">
+              <i data-lucide="pencil"></i>
+            </button>
+            <a class="btn btn-glass btn-icon" href="${escapeHtml(href)}" title="Xem chi tiết">
+              <i data-lucide="arrow-right"></i>
+            </a>
+          </div>
+        </div>
         <button type="button" class="btn btn-danger btn-icon" data-del="${idx}" title="Xóa">
           <i data-lucide="trash-2"></i>
         </button>
@@ -335,13 +376,21 @@ function renderTargets(cfg) {
       if (name) runMonitorScan({ targetName: name });
     });
   });
+  targetsList.querySelectorAll(".t-ops-more").forEach((more) => {
+    more.querySelector(":scope > button")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const isOpen = more.classList.contains("is-open");
+      document.querySelectorAll(".t-ops-more.is-open").forEach((el) => el.classList.remove("is-open"));
+      if (!isOpen) more.classList.add("is-open");
+    });
+  });
   applyScanLockUi();
   targetsList.querySelectorAll("button[data-del]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const name =
         cfgTargets()[Number(btn.getAttribute("data-del"))]?.name || "";
-      if (!confirm("Xóa đối tượng \"" + name + "\"?")) return;
+      if (!confirm("Xóa mục tiêu bảo vệ \"" + name + "\"?")) return;
       try {
         await postJson("/config/targets/delete", { name });
         if (editingTarget() === name) setEditMode(null);
@@ -358,12 +407,23 @@ function renderTargets(cfg) {
 
 function renderSummaries(summaries) {
   const summariesList = document.getElementById("summariesList");
+  const selectBar = document.getElementById("cardsSelectBar");
+  const checkAll = document.getElementById("checkAllCards");
   summariesList.innerHTML = "";
   if (!summaries?.length) {
     summariesList.innerHTML =
       '<div class="empty" title="Bấm Quét để thu thập tin"><i data-lucide="radio"></i>Chưa có tín hiệu</div>';
+    if (selectBar) selectBar.style.display = "none";
     if (window.lucide) lucide.createIcons();
     return;
+  }
+  if (selectBar) selectBar.style.display = "";
+  if (checkAll) {
+    const newCheckAll = checkAll.cloneNode(true);
+    checkAll.replaceWith(newCheckAll);
+    newCheckAll.addEventListener("change", (e) => {
+      document.querySelectorAll("#summariesList .t-check").forEach((cb) => { cb.checked = e.target.checked; });
+    });
   }
   const hours = parseHoursRange();
   summaries.forEach((s) => {
@@ -377,19 +437,25 @@ function renderSummaries(summaries) {
     const nCv = s.change_count ?? 0;
     const snippet = (s.headline || s.digest_short || "").trim().split("\n")[0];
     const pos = positionForTargetName(name);
+    const bio = bioForTargetName(name);
     const card = document.createElement("article");
     card.className = "activity-card";
     card.dataset.status = s.status || "";
     card.dataset.targetName = name;
     card.dataset.targetPosition = pos;
+    card.dataset.targetBio = bio;
     card.dataset.targetSnippet = snippet;
     card.innerHTML = `
       <div class="card-glow"></div>
       <div class="card-inner">
         <div class="card-top">
+          <label class="t-check-wrap card-check-wrap" title="Bao gồm trong «Quét tất cả»">
+            <input type="checkbox" class="t-check" checked />
+          </label>
           <div class="card-title-area">
             <h3>${escapeHtml(name)}</h3>
             ${pos ? `<p class="card-sub-pos">${escapeHtml(pos)}</p>` : ""}
+            ${bio ? `<p class="card-sub-bio">${escapeHtml(bio)}</p>` : ""}
           </div>
           <span class="${statusChipClass(s.status)}">${escapeHtml(statusLabel(s.status))}</span>
         </div>
@@ -399,7 +465,7 @@ function renderSummaries(summaries) {
         </div>
         ${snippet ? `<p class="card-snippet">${escapeHtml(snippet)}</p>` : ""}
         <div class="card-actions">
-          <button type="button" class="btn btn-glass btn-sm btn-scan-target" data-scan-target="${escapeHtml(name)}" title="Quét riêng đối tượng này (không quét các đối tượng khác)">
+          <button type="button" class="btn btn-glass btn-sm btn-scan-target" data-scan-target="${escapeHtml(name)}" title="Quét riêng mục tiêu bảo vệ này (không quét các mục tiêu bảo vệ khác)">
             <i data-lucide="play"></i> Quét riêng
           </button>
           <a class="btn btn-glass btn-sm" href="${escapeHtml(href)}">
@@ -409,7 +475,12 @@ function renderSummaries(summaries) {
       </div>`;
 
     card.querySelector(".card-inner")?.addEventListener("click", (e) => {
-      if (e.target.closest("a, button")) return;
+      if (e.target.closest("a, button, .card-check-wrap")) return;
+      if (e.target.closest("h3")) {
+        const cb = card.querySelector(".t-check");
+        if (cb) cb.checked = !cb.checked;
+        return;
+      }
       location.href = href;
     });
 
@@ -468,7 +539,7 @@ function renderKpiRow(summaries) {
   }
   return `
     <div class="side-kpi-row side-kpi-row-3">
-      <div class="side-kpi"><b>${list.length}</b><span>Đối tượng</span></div>
+      <div class="side-kpi"><b>${list.length}</b><span>mục tiêu bảo vệ</span></div>
       <div class="side-kpi"><b>${nChange}</b><span>Biến động</span></div>
       <div class="side-kpi"><b>${nAct}</b><span>Có hoạt động</span></div>
     </div>`;
@@ -568,7 +639,7 @@ async function loadAll() {
   if (statusData.success !== false) {
     setServerScanning(!!(statusData.status || {}).is_scanning);
   }
-  if (cfg.success === false) throw new Error(cfg.error || "Lỗi tải đối tượng");
+  if (cfg.success === false) throw new Error(cfg.error || "Lỗi tải mục tiêu bảo vệ");
   if (sumData.success === false) throw new Error(sumData.error || "Lỗi tải tín hiệu");
   const targetList = { targets: cfg.targets || [] };
   window.__CFG_TARGETS__ = targetList.targets;
@@ -606,23 +677,30 @@ function applyScanLockUi() {
 
   const btnRunNow = document.getElementById("btnRunNow");
   const runSpinner = document.getElementById("runSpinner");
+  const btnCancel = document.getElementById("btnCancelScan");
   if (btnRunNow) {
     btnRunNow.disabled = locked;
     btnRunNow.title = locked
       ? serverScanning
         ? "Đang quét — vui lòng đợi"
         : "Đang gửi yêu cầu quét…"
-      : "Quét tất cả đối tượng trong danh sách";
+      : "Quét tất cả mục tiêu bảo vệ trong danh sách";
   }
   if (runSpinner) {
     runSpinner.style.display = locked ? "inline-block" : "none";
+  }
+  if (btnCancel) {
+    btnCancel.style.display = locked ? "inline-flex" : "none";
+    btnCancel.disabled = false;
+    btnCancel.innerHTML = '<i data-lucide="square"></i> Hủy quét';
+    if (locked && window.lucide) lucide.createIcons({ nodes: [btnCancel] });
   }
 
   document.querySelectorAll("[data-scan-target], .btn-scan-target").forEach((btn) => {
     btn.disabled = locked;
     btn.title = locked
       ? "Đang quét — vui lòng đợi"
-      : "Quét riêng đối tượng này (không quét các đối tượng khác)";
+      : "Quét riêng mục tiêu bảo vệ này (không quét các mục tiêu bảo vệ khác)";
     btn.classList.remove("scanning");
   });
 }
@@ -658,7 +736,7 @@ function formatScanResultMessage(data, targetName) {
     if (data.telegram_sent > 0) {
       msg += ` · Telegram: ${data.telegram_sent} tin nhắn`;
       if (data.telegram_sent_empty > 0) {
-        msg += ` (${data.telegram_sent_empty} đối tượng trống)`;
+        msg += ` (${data.telegram_sent_empty} mục tiêu bảo vệ trống)`;
       }
     } else if (data.processed_new > 0 && data.telegram_errors?.length) {
       msg += ` · Telegram lỗi: ${data.telegram_errors[0]}`;
@@ -707,18 +785,33 @@ function formatStatusScanMessage(st, targetName) {
   return msg;
 }
 
-async function runMonitorScan({ targetName = null } = {}) {
+function getCheckedTargetNames() {
+  const names = [];
+  document.querySelectorAll("#summariesList .activity-card").forEach((card) => {
+    const cb = card.querySelector(".t-check");
+    if (cb && cb.checked) names.push(card.dataset.targetName || "");
+  });
+  return names.filter(Boolean);
+}
+
+async function runMonitorScan({ targetName = null, targetNames = null } = {}) {
   if (isScanLocked()) {
     return;
   }
   scanBusy = true;
   applyScanLockUi();
   try {
-    const label = targetName ? `Đang quét: ${targetName}…` : "Đang quét tất cả…";
+    const multi = Array.isArray(targetNames) && targetNames.length > 0;
+    const label = targetName
+      ? `Đang quét: ${targetName}…`
+      : multi
+      ? `Đang quét ${targetNames.length} mục tiêu bảo vệ…`
+      : "Đang quét tất cả…";
     flashStatus(label, false);
     const hours = parseHoursRange();
     const body = { scan_hours: hours, ignore_history: true };
     if (targetName) body.target_name = targetName;
+    else if (multi) body.target_names = targetNames;
     const data = await postJson("/monitor/run", body);
     if (data.started) {
       setServerScanning(true);
@@ -809,20 +902,56 @@ window.refreshDashboardData = refreshDashboardData;
 window.applySettingsSaved = refreshDashboardData;
 
 function initDashboard() {
+  document.addEventListener("click", () => {
+    document.querySelectorAll(".t-ops-more.is-open").forEach((el) => el.classList.remove("is-open"));
+  });
+
   const btnRunNow = document.getElementById("btnRunNow");
   const runSpinner = document.getElementById("runSpinner");
   const btnRefresh = document.getElementById("btnRefresh");
   const targetName = document.getElementById("targetName");
   const targetPos = document.getElementById("targetPos");
+  const targetBio = document.getElementById("targetBio");
   const btnAddTarget = document.getElementById("btnAddTarget");
 
-  btnRunNow.addEventListener("click", () => runMonitorScan());
+  btnRunNow.addEventListener("click", () => {
+    const checked = getCheckedTargetNames();
+    const total = cfgTargets().length;
+    if (checked.length > 0 && checked.length < total) {
+      runMonitorScan({ targetNames: checked });
+    } else {
+      runMonitorScan();
+    }
+  });
+
+  document.getElementById("btnCancelScan")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btnCancelScan");
+    if (btn) { btn.disabled = true; btn.textContent = "Đang hủy…"; }
+    try {
+      await postJson("/monitor/cancel", {});
+      flashStatus("Đã gửi yêu cầu hủy — đợi mục tiêu bảo vệ hiện tại xong…", false);
+    } catch (e) {
+      flashStatus(e?.message || "Không thể hủy", false);
+      if (btn) { btn.disabled = false; btn.innerHTML = '<i data-lucide="square"></i> Hủy quét'; if (window.lucide) lucide.createIcons(); }
+    }
+  });
 
   btnRefresh.addEventListener("click", () =>
     loadAll().catch((e) => {
       flashStatus(e?.message || String(e), false);
     })
   );
+
+  document.getElementById("btnToggleAddForm")?.addEventListener("click", () => {
+    const collapse = document.getElementById("addFormCollapse");
+    if (collapse?.hidden) {
+      setEditMode(null);
+      showAddForm();
+      document.getElementById("targetName")?.focus();
+    } else {
+      setEditMode(null);
+    }
+  });
 
   document.getElementById("btnCancelEdit")?.addEventListener("click", () => {
     setEditMode(null);
@@ -832,14 +961,15 @@ function initDashboard() {
   btnAddTarget.addEventListener("click", async () => {
     const name = targetName.value.trim();
     const pos = targetPos.value.trim();
+    const bio = targetBio?.value.trim() || "";
     if (!name) {
       targetName.focus();
       return;
     }
     const original = editingTarget();
     const body = original
-      ? { name, position: pos, original_name: original }
-      : { name, position: pos };
+      ? { name, position: pos, bio, original_name: original }
+      : { name, position: pos, bio };
     try {
       btnAddTarget.disabled = true;
       await postJson("/config/targets/add", body);
@@ -884,7 +1014,63 @@ function initDashboard() {
 
 window.flashStatus = flashStatus;
 
+function initSidebar() {
+  const sidebar = document.getElementById("sidebarEl");
+  const toggleBtn = document.getElementById("btnSidebarToggle");
+  const resizeHandle = document.getElementById("sidebarResizeHandle");
+  if (!sidebar) return;
+
+  const COLLAPSE_KEY = "sidebar-collapsed";
+  const WIDTH_KEY = "sidebar-w";
+
+  // Restore saved width
+  const savedW = localStorage.getItem(WIDTH_KEY);
+  if (savedW) document.documentElement.style.setProperty("--sidebar-w", savedW);
+
+  // Restore collapse state
+  if (localStorage.getItem(COLLAPSE_KEY) === "1") {
+    sidebar.classList.add("collapsed");
+  }
+
+  // Toggle collapse
+  toggleBtn?.addEventListener("click", () => {
+    sidebar.classList.toggle("collapsed");
+    localStorage.setItem(COLLAPSE_KEY, sidebar.classList.contains("collapsed") ? "1" : "0");
+    if (window.lucide) lucide.createIcons();
+  });
+
+  // Drag to resize
+  resizeHandle?.addEventListener("mousedown", (e) => {
+    if (sidebar.classList.contains("collapsed")) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebar.offsetWidth;
+    resizeHandle.classList.add("dragging");
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (e) => {
+      const newW = Math.max(200, Math.min(520, startW + e.clientX - startX));
+      document.documentElement.style.setProperty("--sidebar-w", newW + "px");
+    };
+
+    const onUp = () => {
+      resizeHandle.classList.remove("dragging");
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      const w = getComputedStyle(document.documentElement).getPropertyValue("--sidebar-w").trim();
+      localStorage.setItem(WIDTH_KEY, w);
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    };
+
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   if (window.lucide) lucide.createIcons();
   initDashboard();
+  initSidebar();
 });

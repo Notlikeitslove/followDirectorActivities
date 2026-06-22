@@ -22,6 +22,7 @@ if sys.platform == "win32":
 import google.generativeai as genai
 
 from src.json_io import read_json, write_json
+from src.secrets import apply_runtime_secrets
 from src.paths import (
     CHINH_THONG_PATH,
     CONFIG_PATH,
@@ -162,6 +163,39 @@ ROLE_QUERY_SUFFIX = (
     "(bổ nhiệm OR miễn nhiệm OR giữ chức OR phân công OR tân nhiệm OR quyết định)"
 )
 
+SEARCH_MATCH_MODES = ("related", "related_position", "exact_name", "exact_position", "exact")
+
+
+def normalize_search_match_mode(value: Any) -> str:
+    m = str(value or "related").strip().lower()
+    return m if m in SEARCH_MATCH_MODES else "related"
+
+
+def compose_target_query(name: str, position: str, match_mode: str) -> str:
+    """
+    Tạo truy vấn Google News.
+    - related:          Tên             — chỉ tên, không ngoặc kép
+    - related_position: Chức vụ         — chỉ chức vụ, không ngoặc kép
+    - exact_name:       "Tên"           — chỉ tên, có ngoặc kép
+    - exact_position:   "Chức vụ"       — chỉ chức vụ, có ngoặc kép
+    - exact:            "Tên" "Chức vụ" — cả hai cụm, có ngoặc kép
+    """
+    nm = str(name or "").strip()
+    pos = str(position or "").strip()
+    mode = normalize_search_match_mode(match_mode)
+
+    if mode == "related_position":
+        return pos if pos else nm
+    if mode == "exact_name":
+        return _quote_gnews_term(nm)
+    if mode == "exact_position":
+        return _quote_gnews_term(pos) if pos else _quote_gnews_term(nm)
+    if mode == "exact":
+        nq = _quote_gnews_term(nm)
+        return f"{nq} {_quote_gnews_term(pos)}" if pos else nq
+    # related (default): chỉ tên, không ngoặc kép
+    return nm
+
 _ROLE_CHANGE_STRONG = re.compile(
     r"bổ\s*nhiệm|miễn\s*nhiệm|bãi\s*nhiệm|điều\s*động|bổ\s*nhiệm\s+giữ\s+chức|"
     r"luân\s+chuyển|thay\s+thế|bổ\s+nhiệm\s+lại|giữ\s+chức\s+vụ|được\s+giao\s+giữ",
@@ -179,6 +213,7 @@ _ACTIVITY_ROUTINE = re.compile(
 class Target:
     name: str
     position: str = ""
+    bio: str = ""
 
 
 def load_config() -> Dict[str, Any]:
@@ -228,34 +263,51 @@ AI_SCAN_PROFILES: Dict[str, Dict[str, Any]] = {
         "use_gemini": False,
         "ai_verify_target": False,
         "scan_role_change": False,
+        "require_activity": False,
+        "strict_participation": False,
+    },
+    "participation": {
+        "label": "AI — có sự tham gia",
+        "hint": "Gemini chỉ giữ bài mà đúng mục tiêu bảo vệ có tham gia/hành động/phát biểu/chủ trì/dự hoặc là người được bổ nhiệm/miễn nhiệm.",
+        "use_gemini": True,
+        "ai_verify_target": True,
+        "scan_role_change": False,
+        "require_activity": True,
+        "strict_participation": True,
     },
     "activity": {
-        "label": "AI — hoạt động & đúng đối tượng",
+        "label": "AI — hoạt động & đúng mục tiêu bảo vệ",
         "hint": "Gemini lọc hoạt động và xác nhận đúng tên; không quét truy vấn bổ nhiệm/miễn nhiệm.",
         "use_gemini": True,
         "ai_verify_target": True,
         "scan_role_change": False,
+        "require_activity": True,
+        "strict_participation": False,
     },
     "full": {
         "label": "AI — đầy đủ (cả biến động chức vụ)",
-        "hint": "Thêm lượt tìm bổ nhiệm/miễn nhiệm và kênh biến động; dễ lẫn tin người khác nếu tắt xác nhận đối tượng.",
+        "hint": "Thêm lượt tìm bổ nhiệm/miễn nhiệm và kênh biến động; dễ lẫn tin người khác nếu tắt xác nhận mục tiêu bảo vệ.",
         "use_gemini": True,
         "ai_verify_target": True,
         "scan_role_change": True,
+        "require_activity": True,
+        "strict_participation": False,
     },
     "open": {
-        "label": "AI — không lọc đối tượng (cũ)",
-        "hint": "Gemini bật nhưng không bắt Matched_Target — dễ nhầm người. Nên chuyển sang «hoạt động & đúng đối tượng».",
+        "label": "AI — không lọc mục tiêu bảo vệ (cũ)",
+        "hint": "Gemini bật nhưng không bắt Matched_Target — dễ nhầm người. Nên chuyển sang «hoạt động & đúng mục tiêu bảo vệ».",
         "use_gemini": True,
         "ai_verify_target": False,
         "scan_role_change": False,
+        "require_activity": True,
+        "strict_participation": False,
     },
 }
 
-AI_SCAN_UI_MODES = ("keyword", "activity", "full")
+AI_SCAN_UI_MODES = ("keyword", "participation", "activity", "full")
 
 
-def _gn_flags_snapshot(gn: Dict[str, Any]) -> Tuple[bool, bool, bool]:
+def _gn_flags_snapshot(gn: Dict[str, Any]) -> Tuple[bool, bool, bool, bool, bool]:
     use_g = _gn_bool(gn.get("use_gemini_analysis", gn.get("use_ai", True)), True)
     verify = (
         _gn_bool(gn.get("ai_verify_target"), True)
@@ -267,18 +319,30 @@ def _gn_flags_snapshot(gn: Dict[str, Any]) -> Tuple[bool, bool, bool]:
         if "scan_role_change" in gn
         else True
     )
-    return use_g, verify, role
+    require_activity = (
+        _gn_bool(gn.get("ai_require_activity"), True)
+        if "ai_require_activity" in gn
+        else True
+    )
+    strict_participation = (
+        _gn_bool(gn.get("ai_strict_participation"), False)
+        if "ai_strict_participation" in gn
+        else False
+    )
+    return use_g, verify, role, require_activity, strict_participation
 
 
 def detect_ai_scan_mode(cfg: Optional[Dict[str, Any]] = None) -> str:
     """Suy ra chế độ từ các cờ trong config (tương thích bản cũ)."""
     data = cfg if cfg is not None else load_config()
     gn = data.get("google_news") if isinstance(data.get("google_news"), dict) else {}
-    use_g, verify, role = _gn_flags_snapshot(gn)
+    use_g, verify, role, require_activity, strict_participation = _gn_flags_snapshot(gn)
     if not use_g:
         return "keyword"
     if role:
         return "full"
+    if verify and require_activity and strict_participation:
+        return "participation"
     if verify:
         return "activity"
     return "open"
@@ -294,6 +358,8 @@ def apply_ai_scan_mode(gn: Dict[str, Any], mode: str) -> str:
     gn["use_ai"] = prof["use_gemini"]
     gn["ai_verify_target"] = prof["ai_verify_target"]
     gn["scan_role_change"] = prof["scan_role_change"]
+    gn["ai_require_activity"] = prof["require_activity"]
+    gn["ai_strict_participation"] = prof["strict_participation"]
     gn["ai_scan_mode"] = key
     return key
 
@@ -302,11 +368,13 @@ def _flags_match_profile(gn: Dict[str, Any], mode: str) -> bool:
     if mode not in AI_SCAN_PROFILES:
         return False
     prof = AI_SCAN_PROFILES[mode]
-    use_g, verify, role = _gn_flags_snapshot(gn)
+    use_g, verify, role, require_activity, strict_participation = _gn_flags_snapshot(gn)
     return (
         use_g == prof["use_gemini"]
         and verify == prof["ai_verify_target"]
         and role == prof["scan_role_change"]
+        and require_activity == prof["require_activity"]
+        and strict_participation == prof["strict_participation"]
     )
 
 
@@ -345,6 +413,8 @@ def resolve_ai_scan_options(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, A
         "use_gemini": bool(prof["use_gemini"]),
         "ai_verify_target": bool(prof["ai_verify_target"]),
         "scan_role_change": bool(prof["scan_role_change"]),
+        "require_activity": bool(prof["require_activity"]),
+        "strict_participation": bool(prof["strict_participation"]),
     }
 
 
@@ -384,11 +454,11 @@ def build_keyword_only_ai_result(
 
 
 def _article_passes_ai_filters(
-    ai_result: Dict[str, Any], *, verify_target: bool
+    ai_result: Dict[str, Any], *, verify_target: bool, require_activity: bool = True
 ) -> bool:
-    if not ai_result.get("Is_Activity"):
-        return False
     if verify_target and not ai_result.get("Matched_Target"):
+        return False
+    if require_activity and not ai_result.get("Is_Activity"):
         return False
     return True
 
@@ -423,7 +493,7 @@ def _sanitize_ai_result(
     news_kind: str,
     allow_role_change: bool = True,
 ) -> Dict[str, Any]:
-    """Hậu kiểm Gemini — giảm nhầm đối tượng và nhầm hoạt động với đổi chức vụ."""
+    """Hậu kiểm Gemini — giảm nhầm mục tiêu bảo vệ và nhầm hoạt động với đổi chức vụ."""
     title = str(article.get("title") or "")
     desc = str(article.get("description") or "")
     text = f"{title} {desc}"
@@ -446,7 +516,7 @@ def _sanitize_ai_result(
         change = False
         notes.append("biendong_ten_phai_co_trong_tieu_de")
 
-    if "không liên quan đối tượng" in sl:
+    if "không liên quan mục tiêu bảo vệ" in sl:
         matched = False
         activity = False
         change = False
@@ -533,7 +603,9 @@ def record_matches_ai_display_mode(
     if ai.get("AI_Disabled") or ai.get("Source") == "keyword_scan":
         return False
     return _article_passes_ai_filters(
-        ai, verify_target=bool(ai_opts.get("ai_verify_target"))
+        ai,
+        verify_target=bool(ai_opts.get("ai_verify_target")),
+        require_activity=bool(ai_opts.get("require_activity", True)),
     )
 
 
@@ -634,11 +706,12 @@ def save_history(history_urls: List[str]) -> None:
     write_json(HISTORY_PATH, history_urls)
 
 
-def update_target_identity(old_name: str, new_name: str, position: str) -> None:
-    """Đổi tên/chức vụ đối tượng trong notifications và history."""
+def update_target_identity(old_name: str, new_name: str, position: str, bio: str = "") -> None:
+    """Đổi tên/chức vụ/tiểu sử mục tiêu bảo vệ trong notifications và history."""
     old = str(old_name or "").strip()
     new = str(new_name or "").strip()
     pos = str(position or "").strip()
+    bio_text = str(bio or "").strip()
     if not old or not new:
         return
 
@@ -654,6 +727,7 @@ def update_target_identity(old_name: str, new_name: str, position: str) -> None:
                 continue
             row["target_name"] = new
             row["target_position"] = pos
+            row["target_bio"] = bio_text
     save_notifications(notifs)
 
     if old != new:
@@ -745,7 +819,9 @@ def _google_news_search_by_domains(
     per = max(3, (max_results + len(doms) - 1) // len(doms))
     merged: List[Dict[str, Any]] = []
     seen: Set[str] = set()
-    term = _quote_gnews_term(base)
+    # base đã được người gọi tự đặt ngoặc kép (compose_target_query) — không bọc lại
+    # để tránh ép cụm sai (vd. "Tên Chức vụ" thành một cụm cố định).
+    term = base
 
     for dom in doms:
         q = f"{term} site:{dom}"
@@ -800,6 +876,7 @@ def call_gemini_for_change(
     *,
     news_kind: str = "hoatdong",
     allow_role_change: bool = True,
+    strict_participation: bool = False,
 ) -> Dict[str, Any]:
     genai.configure(api_key=gemini_api_key)
 
@@ -808,6 +885,7 @@ def call_gemini_for_change(
     url = article.get("url", "")
 
     position_ref = target.position.strip() if isinstance(target.position, str) else ""
+    bio_ref = target.bio.strip() if isinstance(target.bio, str) else ""
     position_or_default = position_ref or "chức vụ"
     kind = str(news_kind or "hoatdong").strip()
     kind_hint = (
@@ -817,40 +895,53 @@ def call_gemini_for_change(
         else "Bài tìm qua truy vấn HOẠT ĐỘNG — Is_Change=true rất hiếm; "
         "họp, thăm, phát biểu, làm việc KHÔNG phải đổi chức vụ."
     )
+    participation_rule = (
+        "CHẾ ĐỘ LỌC CÓ SỰ THAM GIA (bắt buộc):\n"
+        "- Is_Activity=true chỉ khi {name} trực tiếp tham gia hoặc là chủ thể trong bài: "
+        "dự, chủ trì, phát biểu, làm việc, thăm, kiểm tra, chỉ đạo, ký/ban hành quyết định, "
+        "được bổ nhiệm/miễn nhiệm/điều động, hoặc là người chịu tác động chính của sự kiện.\n"
+        "- Is_Activity=false nếu bài chỉ nhắc tên {name} để dẫn bối cảnh, so sánh, liệt kê chức danh, "
+        "nói về cơ quan/địa phương/người khác, hồ sơ/tiểu sử tĩnh, nhận định chung, hoặc sự kiện không có {name} tham gia.\n\n"
+        if strict_participation
+        else ""
+    )
 
     prompt = (
         "Bạn là hệ thống phân tích tin tức. "
 
-        "Hãy đọc bài báo sau và chỉ xét đúng đối tượng: {name} (không suy rộng sang người khác). "
-        "Nếu bài KHÔNG nói về hoạt động/việc làm của đối tượng đó, hãy loại bài đó.\n\n"
+        "Hãy đọc bài báo sau và chỉ xét đúng mục tiêu bảo vệ: {name} (không suy rộng sang người khác). "
+        "Luôn xác định Matched_Target trước; đừng đặt Matched_Target=false chỉ vì bài không phải hoạt động.\n\n"
         "Ngữ cảnh truy vấn: {kind_hint}\n\n"
         "QUY TẮC Matched_Target (rất quan trọng):\n"
         "- Matched_Target=true CHỈ KHI bài nói TRỰC TIẾP về {name} — là nhân vật chính, người hành động, hoặc người được bổ nhiệm/miễn nhiệm.\n"
         "- Matched_Target=false nếu chỉ nhắc tên qua loa, nhắc trong danh sách nhiều người, "
         "hay nhầm người khác cùng họ hoặc tên gần giống.\n"
-        "- Việc bài có từ khóa bổ nhiệm/miễn nhiệm nhưng đối tượng là NGƯỜI KHÁC => Matched_Target=false.\n"
+        "- Việc bài có từ khóa bổ nhiệm/miễn nhiệm nhưng mục tiêu bảo vệ là NGƯỜI KHÁC => Matched_Target=false.\n"
         "- Tiêu đề/mô tả có thể chỉ ghi chức danh (vd. Tổng Bí thư) không ghi đủ họ tên — "
         "vẫn Matched_Target=true nếu ngữ cảnh rõ là {name} (chức vụ tham chiếu: {position_ref}) "
         "và không thể hiểu là người khác.\n"
         "- Matched_Target=false nếu không đủ căn cứ xác định là {name} (bài chung chung nhiều lãnh đạo).\n\n"
         "QUY TẮC Is_Activity:\n"
         "- Is_Activity=true khi bài nói việc {name} đang làm (họp, thăm, chủ trì, phát biểu…).\n"
+        "- Nếu bài nói đúng {name} nhưng chỉ là nhắc tên, hồ sơ, nhận định, tiểu sử, hoặc tin nền thì Matched_Target=true và Is_Activity=false.\n"
         "- Không nhầm bài chủ yếu về người/cơ quan khác.\n\n"
+        "{participation_rule}"
         "QUY TẮC Is_Change:\n"
         "- Is_Change=true CHỈ KHI có thông tin RÕ về thay đổi chức vụ/việc làm của đúng {name} "
         "(bổ nhiệm, miễn nhiệm, điều động, bổ nhiệm giữ chức, quyết định giao nhiệm vụ mới…).\n"
         "- Không coi họp, phát biểu, thăm hỏi, hoạt động thường nhật là đổi chức vụ.\n"
         "- Bắt buộc điền From_Position hoặc To_Position hoặc Decision_Text nếu Is_Change=true; "
         "thiếu cả ba => Is_Change=false.\n\n"
-        "Đối tượng: {name}. Chức vụ tham chiếu: {position_ref}.\n\n"
+        "mục tiêu bảo vệ: {name}. Chức vụ tham chiếu: {position_ref}.\n"
+        "Tiểu sử/ngữ cảnh nhận diện: {bio_ref}\n\n"
         "Bài báo:\n"
         "- Tiêu đề: {title}\n"
         "- Mô tả: {description}\n"
         "- URL: {url}\n\n"
         "Trả về ĐÚNG một JSON (bắt buộc có đủ các khóa) với:\n"
-        "Matched_Target (true/false) - bài có nói đúng đối tượng {name} không?\n"
-        "Is_Activity (true/false) - (chỉ tính nếu Matched_Target=true) bài có nói về hoạt động/việc làm của đối tượng không?\n"
-        "Is_Change (true/false) - (chỉ tính nếu Is_Activity=true) bài có nói về thay đổi chức vụ của đối tượng không?\n"
+        "Matched_Target (true/false) - bài có nói đúng mục tiêu bảo vệ {name} không?\n"
+        "Is_Activity (true/false) - (chỉ tính nếu Matched_Target=true) bài có nói về hoạt động/việc làm của mục tiêu bảo vệ không?\n"
+        "Is_Change (true/false) - (chỉ tính nếu Is_Activity=true) bài có nói về thay đổi chức vụ của mục tiêu bảo vệ không?\n"
         "Change_Date (string ISO hoặc 'DD/MM/YYYY'; nếu không có thì để rỗng chuỗi '')\n"
         "From_Position (string; nếu không trích được thì để rỗng chuỗi '')\n"
         "To_Position (string; nếu không trích được thì để rỗng chuỗi '')\n"
@@ -859,7 +950,7 @@ def call_gemini_for_change(
         "Confidence (0-100 số)\n"
         "Không thêm văn bản ngoài JSON.\n\n"
         "Luật Summary (BẮT BUỘC):\n"
-        "- Nếu Matched_Target = false => Summary = 'Không liên quan đối tượng'\n"
+        "- Nếu Matched_Target = false => Summary = 'Không liên quan mục tiêu bảo vệ'\n"
         "- Nếu Matched_Target = true nhưng Is_Activity = false => Summary = 'Không liên quan hoạt động'\n"
         "- Nếu Is_Activity = true và Is_Change = false => Summary đúng 1 câu: '{name}: không thay đổi chức vụ, {position_or_default}.'\n"
         "- Nếu Is_Activity = true và Is_Change = true => Summary đúng 1 câu: '{name}: [DATE], chuyển từ [FROM] sang [TO] theo quyết định [DECISION]'\n"
@@ -868,6 +959,8 @@ def call_gemini_for_change(
     ).format(
         name=target.name,
         position_ref=position_ref,
+        bio_ref=bio_ref or "Không có",
+        participation_rule=participation_rule.format(name=target.name),
         position_or_default=position_or_default,
         kind_hint=kind_hint.format(name=target.name),
         title=title,
@@ -875,7 +968,7 @@ def call_gemini_for_change(
         url=url,
     )
 
-    cfg = load_config()
+    cfg = apply_runtime_secrets(load_config())
     from_cfg = str(cfg.get("gemini_model") or "").strip()
     preferred = str(os.environ.get("GEMINI_MODEL", "")).strip() or from_cfg
     candidate_models = [preferred, "gemini-2.5-flash", "gemini-1.5-flash"]
@@ -999,6 +1092,94 @@ def is_confirmed_role_change(ai_result: Dict[str, Any]) -> bool:
     return bool(from_p or to_p or decision)
 
 
+_ARTICLE_DATE_KEYS = (
+    "published date",
+    "published_at",
+    "publishedAt",
+    "date",
+    "published",
+)
+
+
+def _article_published_raw(art: Dict[str, Any]) -> Any:
+    for k in _ARTICLE_DATE_KEYS:
+        v = art.get(k)
+        if v:
+            return v
+    return None
+
+
+def _published_within_window(
+    art: Dict[str, Any], window_hours: float, *, buffer_hours: float = 6.0
+) -> bool:
+    """
+    Lọc bài sai/cũ thời gian:
+    - Ngoài cửa sổ giờ (quá cũ hoặc thời gian tương lai bất thường) → loại (False).
+    - Không đọc được ngày đăng → GIỮ lại (True) để tránh mất tin thật.
+    parse_ts trả datetime UTC (naive) → so với datetime.utcnow() cho khớp múi giờ.
+    buffer_hours bù lệch múi giờ và độ trễ hiển thị của Google.
+    """
+    ts = parse_ts(_article_published_raw(art))
+    if ts is None:
+        return True
+    now = datetime.utcnow()
+    earliest = now - timedelta(hours=float(window_hours) + float(buffer_hours))
+    latest = now + timedelta(hours=float(buffer_hours))
+    return earliest <= ts <= latest
+
+
+# Domain tài liệu lưu trữ/sách — không phải tin tức, luôn loại bỏ.
+_DEFAULT_EXCLUDE_DOMAINS = {"tulieuvankien.dangcongsan.vn"}
+
+
+
+def resolve_exclude_domains(gn: Optional[Dict[str, Any]] = None) -> Set[str]:
+    """Danh sách domain bị loại (mặc định + cấu hình)."""
+    out = set(_DEFAULT_EXCLUDE_DOMAINS)
+    extra = (gn or {}).get("exclude_domains")
+    if isinstance(extra, list):
+        for d in extra:
+            dom = _norm_domain(str(d))
+            if dom:
+                out.add(dom)
+    return out
+
+
+def _domain_excluded(url: str, exclude: Set[str]) -> bool:
+    if not exclude:
+        return False
+    try:
+        host = _norm_domain(urlparse(str(url or "")).netloc)
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(host == d or host.endswith("." + d) for d in exclude)
+
+
+def _name_appears_capitalized(name: str, title: str, description: str) -> bool:
+    """True nếu tên xuất hiện đúng chữ hoa (phân biệt hoa/thường) trong tiêu đề hoặc mô tả."""
+    nm = str(name or "").strip()
+    if not nm:
+        return False
+    blob = f"{title or ''} {description or ''}"
+    return bool(re.search(r"(?<!\w)" + re.escape(nm) + r"(?!\w)", blob))
+
+
+def _name_false_positive_only(name: str, title: str, description: str) -> bool:
+    """
+    True nếu tên chỉ xuất hiện dạng chữ thường (từ ghép, vd. 'trung đoàn anh dũng').
+    Nếu tên xuất hiện đúng chữ hoa (vd. 'Đoàn Anh Dũng') → bài đang nói về người này → False.
+    """
+    nm = str(name or "").strip()
+    if not nm or " " not in nm:
+        return False
+    if _name_appears_capitalized(nm, title, description):
+        return False
+    blob = f"{title or ''} {description or ''}".lower()
+    return bool(re.search(re.escape(nm.lower()), blob))
+
+
 def _collect_articles_for_target(
     target: Target,
     *,
@@ -1010,12 +1191,15 @@ def _collect_articles_for_target(
     rss_max_per_feed: int = 40,
     scan_role_change: bool = True,
     filter_press: bool = False,
+    match_mode: str = "related",
+    window_hours: float = 0.0,
+    exclude_domains: Optional[Set[str]] = None,
 ) -> List[Tuple[Dict[str, Any], str]]:
     """GNews + RSS; trùng URL ưu tiên biendong (bỏ hoatdong trùng)."""
     pairs: List[Tuple[Dict[str, Any], str]] = []
 
-    q_hd = str(target.name).strip()
-    q_bd = f"{target.name} {ROLE_QUERY_SUFFIX}".strip()
+    q_hd = compose_target_query(target.name, target.position, match_mode)
+    q_bd = f"{_quote_gnews_term(str(target.name).strip())} {ROLE_QUERY_SUFFIX}".strip()
 
     scan_kinds: List[Tuple[str, str]] = [(q_hd, "hoatdong")]
     if scan_role_change:
@@ -1064,6 +1248,49 @@ def _collect_articles_for_target(
     skipped_hd = len(pairs) - len(merged)
     if skipped_hd > 0:
         print(f"  [DEDUP] bỏ {skipped_hd} bài trùng (ưu tiên biến động chức vụ)")
+
+    excl = exclude_domains if exclude_domains is not None else _DEFAULT_EXCLUDE_DOMAINS
+    if excl:
+        before = len(merged)
+        merged = [
+            (art, kind)
+            for art, kind in merged
+            if not _domain_excluded(
+                str(art.get("resolved_url") or art.get("url") or ""), excl
+            )
+        ]
+        dropped = before - len(merged)
+        if dropped > 0:
+            print(f"  [EXCLUDE] bỏ {dropped} bài từ domain bị loại (tài liệu/lưu trữ)")
+
+    before = len(merged)
+    merged = [
+        (art, kind)
+        for art, kind in merged
+        if not _name_false_positive_only(
+            target.name, art.get("title"), art.get("description")
+        )
+    ]
+    dropped_name = before - len(merged)
+    if dropped_name > 0:
+        print(
+            f"  [NAME] bỏ {dropped_name} bài dính tên trong từ ghép "
+            f"(vd. «trung đoàn …» với tên «{target.name}»)"
+        )
+
+    if window_hours and window_hours > 0:
+        before = len(merged)
+        merged = [
+            (art, kind)
+            for art, kind in merged
+            if _published_within_window(art, window_hours)
+        ]
+        dropped = before - len(merged)
+        if dropped > 0:
+            print(
+                f"  [TIME] bỏ {dropped} bài ngoài cửa sổ ~{int(window_hours)}h "
+                f"(quá cũ hoặc sai thời gian); giữ bài không rõ ngày đăng"
+            )
     return merged
 
 
@@ -1079,8 +1306,10 @@ def _apply_decode_and_whitelist(
     decode_workers: int = 4,
     decode_interval: float = 0.15,
     ignore_saved: bool = False,
+    exclude_domains: Optional[Set[str]] = None,
 ) -> Tuple[List[Tuple[Dict[str, Any], str]], int, int]:
     """Lọc history trước decode; chỉ decode URL Google News còn lại."""
+    excl = exclude_domains if exclude_domains is not None else _DEFAULT_EXCLUDE_DOMAINS
     pending: List[Tuple[Dict[str, Any], str]] = []
     skipped_history = 0
 
@@ -1109,6 +1338,7 @@ def _apply_decode_and_whitelist(
     kept: List[Tuple[Dict[str, Any], str]] = []
     skipped_whitelist = 0
     skipped_no_resolve = 0
+    skipped_excluded = 0
     rejected_domains: Dict[str, int] = {}
     for art, kind in pending:
         url = str(art.get("url") or "").strip()
@@ -1117,6 +1347,9 @@ def _apply_decode_and_whitelist(
             resolved = pre_resolved
         else:
             resolved = decoded.get(url) or (url if not is_google_news_url(url) else "")
+        if resolved and _domain_excluded(resolved, excl):
+            skipped_excluded += 1
+            continue
         pub_href = _gnews_publisher_href(art)
         if filter_press and not resolved and pub_href.startswith("http"):
             if whitelist.is_allowed_url(pub_href):
@@ -1156,6 +1389,8 @@ def _apply_decode_and_whitelist(
             )
     if skipped_no_resolve:
         print(f"  [FILTER] bỏ {skipped_no_resolve} bài chưa decode được link báo")
+    if skipped_excluded:
+        print(f"  [EXCLUDE] bỏ {skipped_excluded} bài từ domain bị loại (tài liệu/lưu trữ)")
     return kept, skipped_history, skipped_whitelist
 
 
@@ -1166,6 +1401,7 @@ def _process_gemini_batch(
     *,
     gemini_workers: int,
     allow_role_change: bool = True,
+    strict_participation: bool = False,
 ) -> Tuple[List[Tuple[Dict[str, Any], str, Dict[str, Any]]], List[str]]:
     """Gọi Gemini song song; trả (kết quả, danh sách lỗi)."""
     if not pending:
@@ -1183,6 +1419,7 @@ def _process_gemini_batch(
             art,
             news_kind=kind,
             allow_role_change=allow_role_change,
+            strict_participation=strict_participation,
         )
         return art, kind, ai
 
@@ -1194,17 +1431,25 @@ def _process_gemini_batch(
                 msg = str(exc)
                 print(f"  [AI] worker error: {msg}")
                 errors.append(msg)
-        return out, errors
+    else:
+        with ThreadPoolExecutor(max_workers=w) as pool:
+            futures = [pool.submit(_one, item) for item in pending]
+            for fut in as_completed(futures):
+                try:
+                    out.append(fut.result())
+                except Exception as exc:
+                    msg = str(exc)
+                    print(f"  [AI] worker error: {msg}")
+                    errors.append(msg)
 
-    with ThreadPoolExecutor(max_workers=w) as pool:
-        futures = [pool.submit(_one, item) for item in pending]
-        for fut in as_completed(futures):
-            try:
-                out.append(fut.result())
-            except Exception as exc:
-                msg = str(exc)
-                print(f"  [AI] worker error: {msg}")
-                errors.append(msg)
+    # Collect errors returned inside AI result dicts (e.g. 429 quota, 403 key invalid)
+    seen_gerrs: set = set()
+    for _, _, ai_result in out:
+        gerr = str(ai_result.get("Gemini_Error") or "").strip()
+        if gerr and gerr not in seen_gerrs:
+            seen_gerrs.add(gerr)
+            errors.append(gerr)
+
     return out, errors
 
 
@@ -1212,10 +1457,12 @@ def process_once(
     *,
     scan_hours: Optional[float] = None,
     target_name: Optional[str] = None,
+    target_names: Optional[List[str]] = None,
     ignore_history: bool = False,
+    cancel_fn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Mỗi lượt quét đọc lại config.json — chế độ AI theo ai_scan_mode người dùng đã chọn."""
-    cfg = load_config()
+    cfg = apply_runtime_secrets(load_config())
     gn = cfg.get("google_news") if isinstance(cfg.get("google_news"), dict) else {}
     if not isinstance(gn, dict):
         gn = {}
@@ -1231,10 +1478,12 @@ def process_once(
     use_gemini = ai_opts["use_gemini"]
     verify_target = ai_opts["ai_verify_target"]
     scan_role_change = ai_opts["scan_role_change"]
+    require_activity = ai_opts["require_activity"]
+    strict_participation = ai_opts["strict_participation"]
     ai_mode = ai_opts["mode"]
     gemini_key = str(cfg.get("gemini_api_key") or "").strip()
     if use_gemini and not gemini_key:
-        raise ValueError("Thiếu gemini_api_key trong config.json")
+        raise ValueError("Thiếu gemini_api_key trong config.json hoặc GEMINI_API_KEY/.env")
     if not use_gemini:
         print(
             "[SCAN] Tắt phân tích Gemini — hiển thị/lưu mọi tin Google News & RSS trả về "
@@ -1242,8 +1491,8 @@ def process_once(
         )
     elif ai_mode == "open":
         print(
-            "[SCAN] Cảnh báo: chế độ AI không lọc đối tượng — "
-            "nên chọn «hoạt động & đúng đối tượng» trong Cài đặt"
+            "[SCAN] Cảnh báo: chế độ AI không lọc mục tiêu bảo vệ — "
+            "nên chọn «hoạt động & đúng mục tiêu bảo vệ» trong Cài đặt"
         )
     print(f"[SCAN] Chế độ AI: {ai_opts['label']} ({ai_mode})")
     if ignore_history:
@@ -1252,10 +1501,21 @@ def process_once(
         )
     if not scan_role_change and use_gemini:
         print("  → Không quét truy vấn bổ nhiệm/miễn nhiệm, không lưu kênh biendong")
+    if use_gemini and not require_activity:
+        print("  → Chỉ yêu cầu đúng mục tiêu bảo vệ; không bắt buộc bài là hoạt động")
+    if use_gemini and strict_participation:
+        print("  → Lọc chặt: chỉ lưu bài có sự tham gia/hành động của đúng mục tiêu bảo vệ")
 
     language = str(gn.get("language") or "vi")
     country = str(gn.get("country") or "VN")
     max_results = int(gn.get("max_results_per_target") or 15)
+    match_mode = normalize_search_match_mode(gn.get("search_match_mode"))
+    exclude_domains = resolve_exclude_domains(gn)
+    window_hours = resolve_activity_report_hours(
+        float(scan_hours) if scan_hours is not None else 0.0, gn
+    )
+    mode_label = "chính xác (tên + chức vụ)" if match_mode == "exact" else "liên quan (ưu tiên tên)"
+    print(f"[SCAN] Cách tìm: {mode_label} · cửa sổ thời gian ~{int(window_hours)}h")
 
     targets: List[Target] = []
     for t in cfg.get("targets") or []:
@@ -1263,13 +1523,24 @@ def process_once(
             continue
         name = str(t.get("name", "")).strip()
         if name:
-            targets.append(Target(name=name, position=str(t.get("position", ""))))
+            targets.append(
+                Target(
+                    name=name,
+                    position=str(t.get("position", "")),
+                    bio=str(t.get("bio", "")),
+                )
+            )
 
     filter_name = str(target_name or "").strip()
+    filter_names = [str(n).strip() for n in (target_names or []) if str(n).strip()]
     if filter_name:
         targets = [t for t in targets if t.name == filter_name]
         if not targets:
-            raise ValueError(f'Không tìm thấy đối tượng "{filter_name}" trong cấu hình')
+            raise ValueError(f'Không tìm thấy mục tiêu bảo vệ "{filter_name}" trong cấu hình')
+    elif filter_names:
+        targets = [t for t in targets if t.name in filter_names]
+        if not targets:
+            raise ValueError(f'Không tìm thấy mục tiêu bảo vệ nào trong danh sách đã chọn')
 
     perf = _scan_perf_options(gn)
     filter_press = is_chinh_thong_filter_enabled(cfg)
@@ -1293,7 +1564,12 @@ def process_once(
     skipped_whitelist_total = 0
     ai_errors: List[str] = []
 
+    cancelled = False
     for ti, target in enumerate(targets, start=1):
+        if cancel_fn is not None and cancel_fn():
+            print(f"[SCAN] Hủy quét theo yêu cầu — đã xong {ti - 1}/{len(targets)} mục tiêu bảo vệ", flush=True)
+            cancelled = True
+            break
         print(f"[SCAN] ({ti}/{len(targets)}) {target.name}")
         sys.stdout.flush()
         raw_pairs = _collect_articles_for_target(
@@ -1306,6 +1582,9 @@ def process_once(
             rss_max_per_feed=perf["rss_max_per_feed"],
             scan_role_change=scan_role_change,
             filter_press=filter_press,
+            match_mode=match_mode,
+            window_hours=window_hours,
+            exclude_domains=exclude_domains,
         )
         pairs, skipped_hist, skipped_wl = _apply_decode_and_whitelist(
             raw_pairs,
@@ -1318,6 +1597,7 @@ def process_once(
             decode_workers=perf["decode_workers"],
             decode_interval=perf["decode_interval"],
             ignore_saved=ignore_history,
+            exclude_domains=exclude_domains,
         )
         skipped_history_dup += skipped_hist
         skipped_pre_decode += skipped_hist
@@ -1346,6 +1626,7 @@ def process_once(
                 to_analyze,
                 gemini_workers=perf["gemini_workers"],
                 allow_role_change=scan_role_change,
+                strict_participation=strict_participation,
             )
             ai_errors.extend(batch_errors)
         else:
@@ -1369,7 +1650,11 @@ def process_once(
                 f"kind={news_kind} verify_target={verify_target}"
             )
 
-            if not _article_passes_ai_filters(ai_result, verify_target=verify_target):
+            if not _article_passes_ai_filters(
+                ai_result,
+                verify_target=verify_target,
+                require_activity=require_activity,
+            ):
                 scan_results.append({"url": url, "skipped": True, "ai_result": ai_result})
                 continue
 
@@ -1377,6 +1662,7 @@ def process_once(
                 "timestamp": now_iso,
                 "target_name": target.name,
                 "target_position": target.position,
+                "target_bio": target.bio,
                 "title": art.get("title", ""),
                 "description": art.get("description", "") or "",
                 "url": url,
@@ -1436,13 +1722,14 @@ def process_once(
         print(f"  [AI] tổng {len(ai_errors)} lỗi trong lượt quét này")
 
     print(
-        f"[SCAN] Hoàn tất — {len(targets)} đối tượng, +{saved_count} tin mới, "
+        f"[SCAN] Hoàn tất — {len(targets)} mục tiêu bảo vệ, +{saved_count} tin mới, "
         f"{len(history_set)} URL trong history"
     )
     sys.stdout.flush()
 
     return {
         "success": True,
+        "cancelled": cancelled,
         "processed_new": saved_count,
         "processed": scan_results,
         "history_size": len(history_set),
@@ -1654,10 +1941,15 @@ def collect_target_detail(
     name, hrs_act, hrs_role, rows_hd, rows_bd = _target_window_rows(
         notifs, target_name, since_hours, gn=gn
     )
-    summary = _build_target_summary(name, hrs_act, hrs_role, rows_hd, rows_bd, since_hours)
+
+    # Tách relevant vs irrelevant dựa trên user_label
+    rows_hd_rel = [r for r in rows_hd if r.get("user_label") != "irrelevant"]
+    rows_hd_irrel = [r for r in rows_hd if r.get("user_label") == "irrelevant"]
+
+    summary = _build_target_summary(name, hrs_act, hrs_role, rows_hd_rel, rows_bd, since_hours)
     report_lines = [summary.get("digest_text", ""), ""]
     report_lines.append(f"=== Tin hoạt động ({hrs_act}h) ===")
-    for r in reversed(rows_hd):
+    for r in reversed(rows_hd_rel):
         report_lines.append(f"- {r.get('title', '')} | {article_link_url(r)}")
     report_lines.append("")
     report_lines.append(f"=== Tin chức vụ ({hrs_role}h) ===")
@@ -1670,7 +1962,8 @@ def collect_target_detail(
         "role_hours": hrs_role,
         "summary": summary,
         "report_text": "\n".join(report_lines).strip(),
-        "records_hoatdong": [enrich_record_for_api(r) for r in reversed(rows_hd)],
+        "records_hoatdong": [enrich_record_for_api(r) for r in reversed(rows_hd_rel)],
+        "records_hoatdong_irrelevant": [enrich_record_for_api(r) for r in reversed(rows_hd_irrel)],
         "records_biendong": [enrich_record_for_api(r) for r in reversed(rows_bd)],
     }
 

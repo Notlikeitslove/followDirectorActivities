@@ -87,6 +87,7 @@
 
   const AI_MODE_ICONS = {
     keyword: "text-search",
+    participation: "user-search",
     activity: "user-check",
     full: "briefcase",
   };
@@ -98,8 +99,13 @@
       hint: "Lưu tin theo truy vấn Google News/RSS, không gọi AI, không kênh biến động.",
     },
     {
+      id: "participation",
+      label: "AI — có sự tham gia",
+      hint: "Chỉ giữ bài mà đúng mục tiêu bảo vệ có tham gia/hành động/chủ trì/phát biểu hoặc là chủ thể chính.",
+    },
+    {
       id: "activity",
-      label: "AI — hoạt động & đúng đối tượng",
+      label: "AI — hoạt động & đúng mục tiêu bảo vệ",
       hint: "Gemini lọc hoạt động và xác nhận đúng tên; không quét truy vấn bổ nhiệm/miễn nhiệm.",
     },
     {
@@ -165,10 +171,6 @@
         const mode = card.getAttribute("data-mode");
         if (!mode) return;
         setAiScanModeValue(mode);
-        saveAiScanModeImmediate(mode).catch((e) => {
-          alert(e?.message || String(e));
-          loadSettings().catch(() => {});
-        });
         if (window.lucide) lucide.createIcons();
       });
     });
@@ -349,6 +351,11 @@
       );
     }
     document.getElementById("setFilterChinhThong").checked = !!s.filter_chinh_thong_only;
+    const smEl = document.getElementById("setSearchMatchMode");
+    if (smEl) {
+      const valid = ["related", "related_position", "exact_name", "exact_position", "exact"];
+      smEl.value = valid.includes(s.search_match_mode) ? s.search_match_mode : "related";
+    }
     document.getElementById("setMaxResults").value = String(s.max_results_per_target ?? 15);
     const rssEl = document.getElementById("setUseRss");
     if (rssEl) rssEl.checked = s.use_rss_feeds !== false;
@@ -362,8 +369,20 @@
     document.getElementById("setTelegramRoleOnly").checked = !!s.notify_role_change_only;
     const tgEmpty = document.getElementById("setTelegramNotifyEmpty");
     if (tgEmpty) tgEmpty.checked = !!s.notify_on_empty;
-    document.getElementById("setTelegramToken").value = s.bot_token || "";
-    document.getElementById("setTelegramChatId").value = s.chat_id || "";
+    const tgToken = document.getElementById("setTelegramToken");
+    const tgChat = document.getElementById("setTelegramChatId");
+    if (tgToken) {
+      tgToken.value = "";
+      tgToken.placeholder = s.bot_token_configured
+        ? "Bot token đã cấu hình — nhập token mới nếu muốn đổi"
+        : "Bot token (từ @BotFather)";
+    }
+    if (tgChat) {
+      tgChat.value = "";
+      tgChat.placeholder = s.chat_id_configured
+        ? "Chat ID đã cấu hình — nhập ID mới nếu muốn đổi"
+        : "Chat ID người/nhóm nhận (không phải ID bot)";
+    }
 
     pressSources = (data.press_sources || []).map((p) => ({
       name: p.name || "",
@@ -457,6 +476,7 @@
     const body = {
       ai_scan_mode: getSelectedAiScanMode(),
       filter_chinh_thong_only: document.getElementById("setFilterChinhThong").checked,
+      search_match_mode: document.getElementById("setSearchMatchMode")?.value || "related",
       max_results_per_target: Number(document.getElementById("setMaxResults").value) || 15,
       use_rss_feeds: document.getElementById("setUseRss")?.checked !== false,
       auto_scan_enabled: document.getElementById("setAutoScan")?.checked !== false,
